@@ -16,6 +16,8 @@ package generator
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,26 +30,43 @@ import (
 // when Read does not return within 30 s of its context ending. Read must
 // return as soon as its context ends in every phase where it can block: the
 // rate limiter, the burst sleep and the exhausted recordCount. The source runs
-// behind the real middleware chain (NewSource).
+// behind the real middleware chain (NewSource), so the connector's Read runs in
+// the SDK's read-ahead goroutine and Teardown waits for that goroutine.
+//
+// A case only proves something if the read-ahead goroutine is inside the
+// blocking call when Teardown runs. If it is parked on a full read-ahead buffer
+// instead, Teardown stops it without the connector's ctx handling ever being
+// exercised. Cases that name blockedIn assert that the call is on a goroutine
+// stack before Teardown.
 func TestTeardown_WhileReadIsBlocked(t *testing.T) {
 	tests := []struct {
 		name string
 		cfg  map[string]string
 		// readN is the number of Reads that complete before the blocked one.
 		readN int
+		// blockedIn, when set, is a function that must be on some goroutine's
+		// stack before Teardown runs.
+		blockedIn string
 	}{
 		{
-			name:  "rate limiter",
-			cfg:   map[string]string{"rate": "0.001", "format.type": "raw", "format.options.id": "int"},
-			readN: 1,
+			name:      "rate limiter",
+			cfg:       map[string]string{"rate": "0.001", "format.type": "raw", "format.options.id": "int"},
+			readN:     1,
+			blockedIn: "rate.(*Limiter).Wait",
 		},
 		{
+			// A 1ns generate window has ended before the read-ahead goroutine's
+			// first Read, so that Read goes straight into the 1h sleep and no
+			// record ever reaches the read-ahead buffer. With a longer window
+			// the goroutine fills the buffer and parks on the channel send,
+			// and Teardown never meets the sleep.
 			name: "burst sleep",
 			cfg: map[string]string{
-				"burst.generateTime": "10ms", "burst.sleepTime": "1h",
+				"burst.generateTime": "1ns", "burst.sleepTime": "1h",
 				"format.type": "raw", "format.options.id": "int",
 			},
-			readN: 1,
+			readN:     0,
+			blockedIn: "conduit-connector-generator.(*Source).sleepBetweenBursts",
 		},
 		{
 			name:  "record count reached",
@@ -70,8 +89,6 @@ func TestTeardown_WhileReadIsBlocked(t *testing.T) {
 				is.NoErr(err)
 			}
 
-			time.Sleep(50 * time.Millisecond) // past the 10ms burst window
-
 			readCtx, cancel := context.WithCancel(ctx)
 			readDone := make(chan struct{})
 			go func() {
@@ -79,6 +96,9 @@ func TestTeardown_WhileReadIsBlocked(t *testing.T) {
 				_, _ = s.Read(readCtx)
 			}()
 			time.Sleep(200 * time.Millisecond) // let Read reach its blocking point
+			if tc.blockedIn != "" {
+				waitForStack(t, tc.blockedIn)
+			}
 
 			cancel() // what the SDK does to the Read context at Stop and Teardown
 			select {
@@ -96,6 +116,24 @@ func TestTeardown_WhileReadIsBlocked(t *testing.T) {
 				t.Fatal("Teardown did not return")
 			}
 		})
+	}
+}
+
+// waitForStack fails the test unless fn shows up on some goroutine's stack
+// within 5 s.
+func waitForStack(t *testing.T, fn string) {
+	t.Helper()
+	buf := make([]byte, 1<<20)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := runtime.Stack(buf, true)
+		if strings.Contains(string(buf[:n]), fn) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no goroutine is blocked in %s; the case does not exercise it", fn)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
